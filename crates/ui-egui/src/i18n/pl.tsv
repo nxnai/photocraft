@@ -3648,3 +3648,6 @@ curves	Smooth	Wygładź
 	Remove after each stroke	Usuwaj po każdym pociągnięciu
 	Apply the removal ({key})	Zastosuj usuwanie ({key})
 	Strokes to remove: {n} (Enter applies, Esc cancels)	Pociągnięcia do usunięcia: {n} (Enter stosuje, Esc anuluje)
+	Before	Przed
+	Show Before  (P)	Pokaż przed  (P)
+	Show After  (P)	Pokaż po  (P)

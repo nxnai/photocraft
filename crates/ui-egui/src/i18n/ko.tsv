@@ -3221,3 +3221,6 @@ curves	Smooth	매끄럽게
 	Remove after each stroke	획마다 제거
 	Apply the removal ({key})	제거 적용 ({key})
 	Strokes to remove: {n} (Enter applies, Esc cancels)	제거할 획: {n} (Enter 적용, Esc 취소)
+	Before	적용 전
+	Show Before  (P)	적용 전 보기  (P)
+	Show After  (P)	적용 후 보기  (P)

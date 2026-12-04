@@ -86,6 +86,18 @@ pub fn step(zoom: f32, dir: i32, size: [u32; 2]) -> f32 {
     clamp(next, size)
 }
 
+/// Zoom In (`dir` > 0) or Zoom Out (`dir` < 0) from `zoom` along [`LADDER`], within `lo..=hi`: for
+/// a view with a zoom range of its own, such as Liquify's preview (#7210).
+pub fn step_in_range(zoom: f32, dir: i32, lo: f32, hi: f32) -> f32 {
+    let z = if zoom.is_finite() { zoom.clamp(lo, hi) } else { 1.0 };
+    let next = if dir > 0 {
+        LADDER.iter().copied().find(|s| *s > z * 1.001).unwrap_or(hi)
+    } else {
+        LADDER.iter().rev().copied().find(|s| *s < z * 0.999).unwrap_or(z)
+    };
+    next.clamp(lo, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
