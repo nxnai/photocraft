@@ -2656,3 +2656,6 @@ curves	Smooth	平滑
 	Remove after each stroke	每次描边后移除
 	Apply the removal ({key})	应用移除 ({key})
 	Strokes to remove: {n} (Enter applies, Esc cancels)	待移除的描边：{n}（Enter 应用，Esc 取消）
+	Before	之前
+	Show Before  (P)	显示之前  (P)
+	Show After  (P)	显示之后  (P)

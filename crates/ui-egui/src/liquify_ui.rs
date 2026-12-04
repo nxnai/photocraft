@@ -5,11 +5,12 @@
 //! (`ProxyImage`), re-rendered through the displacement field only where a dab changed it
 //! (bilinear field and source), and uploaded with a partial texture update. A dab plus its
 //! update costs well under a millisecond on a 24 MP layer (see `bench_liquify`). Strokes are
-//! recorded exactly as the engine replays them (`stroke_begin` + `stroke_segment` per point), so
-//! OK runs `filter.liquify` with the same strokes and gets the same field.
+//! recorded exactly as the engine replays them (`stroke_begin` + `stroke_segment_live` per point,
+//! each point with the milliseconds since the last), so OK runs `filter.liquify` with the same
+//! strokes and gets the same field.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect as ERect, Sense, Stroke, TextureHandle, pos2, vec2};
-use photocraft_algo::liquify::{LiquifyField, LiquifyStroke, LiquifyTool, ProxyImage, auto_cell};
+use egui::{Color32, FontId, Pos2, Rect as ERect, Sense, Stroke, TextureHandle, pos2, vec2};
+use photocraft_algo::liquify::{LiquifyField, LiquifyStroke, LiquifyTool, MAX_LIVE_MS, ProxyImage, auto_cell};
 use photocraft_doc::LayerId;
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
@@ -156,6 +157,12 @@ pub struct LiquifyDialog {
     pub dab_ms: f64,
     /// CPU time spent refreshing the zoomed-in source-resolution preview.
     pub preview_ms: f64,
+    /// Preview (P): off, the image is drawn unwarped while strokes still change the field, as
+    /// Photoshop's Preview checkbox does (#7905). Every opening starts with it on.
+    pub preview: bool,
+    /// The undisplaced field drawn while Preview is off. It is as large as `field`, so it exists
+    /// only while Preview is off: made when Preview is turned off, freed when it's turned back on.
+    identity: Option<LiquifyField>,
 }
 
 fn union(a: Option<[usize; 4]>, b: [usize; 4]) -> Option<[usize; 4]> {
@@ -187,6 +194,7 @@ impl LiquifyDialog {
             "strokes": self.strokes.len() + usize::from(self.cur.is_some()),
             "redo": self.redo.len(),
             "meshSize": self.cell,
+            "preview": self.preview,
             "maxDisplacement": self.field.max_displacement(),
             "proxy": [self.proxy.w, self.proxy.h],
             "dabMs": self.dab_ms,
@@ -232,11 +240,15 @@ impl LiquifyDialog {
         self.last_dab = now;
     }
 
+    /// Continues the stroke to `p`. The point is recorded live, with the milliseconds since the
+    /// previous one, so the brush follows the pointer exactly and the stationary tools work by
+    /// real elapsed time ([`LiquifyField::stroke_segment_live`]); OK replays the same.
     fn extend(&mut self, p: [f64; 3], now: f64) {
         let Some((mut s, last)) = self.cur.take() else { return };
+        let ms = if (now - self.last_dab).is_finite() { (now - self.last_dab).max(0.0) } else { 0.0 };
         let t0 = crate::gpu_canvas::now_ms();
-        let d = self.field.stroke_segment(&s, last, p);
-        s.points.push(p.to_vec());
+        let d = self.field.stroke_segment_live(&s, last, p, ms);
+        s.points.push(vec![p[0], p[1], p[2], ms]);
         self.mark(d, matches!(s.tool, LiquifyTool::Freeze | LiquifyTool::Thaw));
         self.render_dirty();
         self.dab_ms = crate::gpu_canvas::now_ms() - t0;
@@ -322,14 +334,50 @@ impl LiquifyDialog {
     /// Re-renders the dirty proxy pixels into `out` (the texture upload happens in `show`).
     fn render_dirty(&mut self) {
         if let Some(r) = self.dirty {
-            self.proxy.render(&self.field, r, &mut self.out);
+            let field = self.identity.as_ref().filter(|_| !self.preview).unwrap_or(&self.field);
+            self.proxy.render(field, r, &mut self.out);
         }
+    }
+
+    /// Turns Preview on or off: the whole preview is redrawn with, or without, the warp.
+    pub fn set_preview(&mut self, on: bool) {
+        if on == self.preview {
+            return;
+        }
+        self.identity = (!on).then(|| LiquifyField::new(self.canvas, self.cell));
+        self.preview = on;
+        self.dirty = Some([0, 0, self.proxy.w, self.proxy.h]);
+        self.render_dirty();
+        self.view_dirty = self.view_bounds;
+    }
+
+    /// View › Zoom In / Zoom Out / Fit on Screen / 100% (by its command id) on the preview, about
+    /// its centre: from the keys and from the zoom buttons over the preview.
+    fn zoom_command(&mut self, id: &str) {
+        self.zoom = match id {
+            "view.zoomIn" => crate::zoom_levels::step_in_range(self.zoom, 1, ZOOM_MIN, ZOOM_MAX),
+            "view.zoomOut" => crate::zoom_levels::step_in_range(self.zoom, -1, ZOOM_MIN, ZOOM_MAX),
+            // Fit on Screen: the preview fits and centres the image on its next frame.
+            "view.fitOnScreen" => 0.0,
+            _ => 1.0,
+        };
+    }
+
+    /// Whether the source-resolution view is drawn instead of the proxy: whenever a proxy pixel
+    /// would cover more than a screen pixel (the proxy is the layer shrunk to at most
+    /// [`PROXY_SIDE`]), so fine work shows as it is done, down to the zoom where a document pixel
+    /// is a screen pixel. Below that the view would hold more pixels than the screen shows, and
+    /// re-rendering it on every pan and zoom costs more than it gives. On a 2× display that is
+    /// from 50 %, where it used to be from 100 %.
+    fn detail_view(&self, pixels_per_point: f32) -> bool {
+        let device = self.zoom * pixels_per_point;
+        device >= 1.0 && device * self.proxy.scale as f32 > 1.0
     }
 
     /// Builds or updates the visible source-resolution viewport. At ordinary zoom the whole-layer
     /// proxy remains cheaper; above 100%, a full-resolution crop is enough to fill the preview.
     fn update_view_preview(&mut self, ctx: &egui::Context, area: ERect) {
-        if self.zoom <= 1.0 {
+        if !self.detail_view(ctx.pixels_per_point()) {
             return;
         }
         let half_w = f64::from(area.width() / self.zoom) * 0.5;
@@ -372,7 +420,8 @@ impl LiquifyDialog {
             return;
         }
         let started = crate::gpu_canvas::now_ms();
-        let rendered = ProxyImage::render_full_resolution(&self.source, &self.field, bounds, dirty, &mut self.view_out, &mut self.view_source_scratch);
+        let field = self.identity.as_ref().filter(|_| !self.preview).unwrap_or(&self.field);
+        let rendered = ProxyImage::render_full_resolution(&self.source, field, bounds, dirty, &mut self.view_out, &mut self.view_source_scratch);
         if !rendered {
             self.view_bounds = None;
             self.view_tex = None;
@@ -482,6 +531,8 @@ pub fn open(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String> 
         last_dab: 0.0,
         dab_ms: 0.0,
         preview_ms: 0.0,
+        preview: true,
+        identity: None,
     };
     // A sensible starting brush (about a tenth of the image), then the settings last used, so
     // Liquify opens as it was left (#418). Saved values are clamped; a bad one is skipped.
@@ -534,6 +585,9 @@ pub fn control(app: &mut PhotocraftApp, ui: &Value) -> Result<Value, String> {
     d.opts.apply(ui)?;
     let num = |k: &str| ui.get(k).and_then(Value::as_f64).map(|v| v as f32);
     let flag = |k: &str| ui.get(k).and_then(Value::as_bool);
+    if let Some(on) = flag("preview") {
+        d.set_preview(on);
+    }
     if flag("undo") == Some(true) {
         d.undo();
     }
@@ -570,7 +624,37 @@ fn alt_tool(t: LiquifyTool) -> LiquifyTool {
 /// pointer-down subtracts from the freeze mask (lasso), reverses a twirl and swaps Pucker/Bloat;
 /// Shift adds to the mask, same as no modifier.
 pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) {
-    let now = crate::gpu_canvas::now_ms();
+    pointer_at(app, ev, mods, crate::gpu_canvas::now_ms());
+}
+
+/// One frame's queued pointer events, at frame time `now` (ms). The frame's moves share the time
+/// since the last point evenly, as they would arriving one per frame: the events are handled one
+/// after another, so reading the clock for each gave the first move nearly the whole frame and
+/// the rest only processing time, which changed the stationary tools' strength and where it
+/// landed. After a stall the frame counts for at most [`MAX_LIVE_MS`] in all, as one point would.
+fn dispatch_frame(app: &mut PhotocraftApp, events: Vec<ToolEvent>, mods: egui::Modifiers, now: f64) {
+    let moves = events.iter().filter(|e| matches!(e, ToolEvent::Move { .. })).count();
+    let mut start = now;
+    if let Some(d) = app.distort.liquify.as_mut().filter(|d| d.cur.is_some()) {
+        if now - d.last_dab > MAX_LIVE_MS {
+            d.last_dab = now - MAX_LIVE_MS;
+        }
+        start = d.last_dab;
+    }
+    let mut k = 0usize;
+    for ev in events {
+        let t = if matches!(ev, ToolEvent::Move { .. }) && start.is_finite() && start < now {
+            k += 1;
+            start + (now - start) * k as f64 / moves as f64
+        } else {
+            now
+        };
+        pointer_at(app, ev, mods, t);
+    }
+}
+
+/// [`pointer`] at time `now` (ms).
+fn pointer_at(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, now: f64) {
     let Some(d) = app.distort.liquify.as_mut() else { return };
     match ev {
         ToolEvent::Down { x, y, pressure } => {
@@ -606,7 +690,17 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) {
 }
 
 pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    // ⌘+ / ⌘− / ⌘0 / ⌘1 (or their overrides) zoom the preview, not the canvas behind it (#7210).
+    let nav = if app.distort.liquify.is_some() { crate::shortcuts::nav_shortcut(app, ctx) } else { None };
     let Some(d) = app.distort.liquify.as_mut() else { return };
+    if let Some(id) = nav {
+        d.zoom_command(id);
+    }
+    // P toggles Preview, as in Photoshop (#7905).
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P)) {
+        let on = !d.preview;
+        d.set_preview(on);
+    }
     let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
     if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::Z)) {
         d.redo();
@@ -705,6 +799,15 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let mut action: Option<&str> = None;
     let mut events: Vec<ToolEvent> = Vec::new();
     let mut mods = egui::Modifiers::NONE;
+    let pinch_zooms = app.session.prefs().enhanced_controls.zoom_with_trackpad_pinch;
+    let keys = |id: &str| crate::shortcuts::shortcut_label(app, id).map(|k| format!("  ({k})")).unwrap_or_default();
+    let tips = [
+        format!("{}{}", tl!("Zoom Out"), keys("view.zoomOut")),
+        format!("{}{}", tl!("Zoom In"), keys("view.zoomIn")),
+        format!("{}{}", tl!("Fit on Screen"), keys("view.fitOnScreen")),
+        format!("{}{}", tl!("100%"), keys("view.actualPixels")),
+    ];
+    let mut zoom_cmd: Option<&'static str> = None;
     egui::Area::new(egui::Id::new("liquify-dialog")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let Some(d) = app.distort.liquify.as_mut() else { return };
         d.upload(ctx);
@@ -715,14 +818,36 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let title = ERect::from_min_size(full.min, vec2(full.width(), 30.0));
         painter.rect_filled(title, 0.0, t.dock);
         painter.line_segment([title.left_bottom(), title.right_bottom()], Stroke::new(1.0, t.separator));
+        // Zoom and Before/After where they are seen, at the right of the title strip: the wheel,
+        // a pinch and ⌘+ / ⌘− / ⌘0 / ⌘1 / P do the same.
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(title.shrink2(vec2(10.0, 3.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        bar.spacing_mut().item_spacing.x = 4.0;
+        let compare = if d.preview { tl!("Show Before  (P)") } else { tl!("Show After  (P)") };
+        if widgets::compact_button(&mut bar, compare, 22.0).clicked() {
+            let on = !d.preview;
+            d.set_preview(on);
+        }
+        bar.add_space(8.0);
+        if widgets::compact_button(&mut bar, tl!("100%"), 22.0).on_hover_text(&tips[3]).clicked() {
+            zoom_cmd = Some("view.actualPixels");
+        }
+        if widgets::compact_button(&mut bar, tl!("Fit"), 22.0).on_hover_text(&tips[2]).clicked() {
+            zoom_cmd = Some("view.fitOnScreen");
+        }
+        if crate::icons::button(&mut bar, "plus", 24.0, false, &tips[1]).clicked() {
+            zoom_cmd = Some("view.zoomIn");
+        }
+        if crate::icons::button(&mut bar, "minus", 24.0, false, &tips[0]).clicked() {
+            zoom_cmd = Some("view.zoomOut");
+        }
+        // The title in the strip left of those controls (centred on the window when it fits).
+        let free = ERect::from_min_max(title.min, pos2(bar.min_rect().left() - 12.0, title.max.y));
         let pct = if d.zoom > 0.0 { d.zoom * 100.0 } else { 100.0 };
-        painter.text(
-            title.center(),
-            Align2::CENTER_CENTER,
-            format!("{} ({}, {:.0}%)", tl!("Liquify…").trim_end_matches('…'), d.layer_name, pct),
-            FontId::proportional(13.0),
-            t.text,
-        );
+        let before = if d.preview { String::new() } else { format!(" — {}", tl!("Before")) };
+        let text = format!("{} ({}, {:.0}%){before}", tl!("Liquify…").trim_end_matches('…'), d.layer_name, pct);
+        let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), t.text);
+        let x = (title.center().x - galley.size().x / 2.0).min(free.right() - galley.size().x).max(free.left() + 10.0);
+        painter.with_clip_rect(free).galley(pos2(x, title.center().y - galley.size().y / 2.0), galley, t.text);
         let body = ERect::from_min_max(pos2(full.left(), title.bottom()), full.max);
         // Left tool strip.
         let left = ERect::from_min_size(body.min, vec2(LEFT_W, body.height()));
@@ -747,7 +872,9 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let right = ERect::from_min_size(pos2(body.right() - RIGHT_W, body.top()), vec2(RIGHT_W, body.height()));
         painter.rect_filled(right, 0.0, t.dock);
         painter.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.separator));
-        let mut props = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(14.0, 12.0))));
+        // The properties scroll above the Preview row and the buttons.
+        let props_rect = ERect::from_min_max(right.min + vec2(14.0, 12.0), pos2(right.right() - 14.0, (right.bottom() - 84.0).max(right.top() + 12.0)));
+        let mut props = ui.new_child(egui::UiBuilder::new().max_rect(props_rect));
         egui::ScrollArea::vertical().id_salt("liquify-props").show(&mut props, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             widgets::section_label(ui, tl!("Brush Tool Options"));
@@ -805,6 +932,15 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 .size(11.0),
             );
         });
+        // Preview, centred above OK and Cancel as in Photoshop (#7905).
+        let label_w = ui.fonts_mut(|f| f.layout_no_wrap(tl!("Preview").to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x);
+        let row_w = (label_w + 30.0).min(RIGHT_W - 28.0);
+        let preview_row = ERect::from_center_size(pos2(right.center().x, right.bottom() - 64.0), vec2(row_w, 24.0));
+        let mut pr = ui.new_child(egui::UiBuilder::new().max_rect(preview_row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let mut preview = d.preview;
+        if widgets::checkbox(&mut pr, &mut preview, tl!("Preview")).changed() {
+            d.set_preview(preview);
+        }
         // Footer buttons.
         let foot = ERect::from_min_size(pos2(right.left() + 14.0, right.bottom() - 48.0), vec2(RIGHT_W - 28.0, 32.0));
         let mut fb = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -821,22 +957,30 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let area = ERect::from_min_max(pos2(left.right(), body.top()), pos2(right.left(), body.bottom()));
         painter.rect_filled(area, 0.0, t.canvas);
         let (cw, ch) = (d.canvas.width() as f32, d.canvas.height() as f32);
+        if let Some(id) = zoom_cmd {
+            d.zoom_command(id);
+        }
         if d.zoom <= 0.0 {
-            d.zoom = ((area.width() - 40.0) / cw).min((area.height() - 40.0) / ch).clamp(0.01, 4.0);
+            d.zoom = ((area.width() - 40.0) / cw).min((area.height() - 40.0) / ch).clamp(ZOOM_MIN, 4.0);
             d.center = [f64::from(d.canvas.x0) + f64::from(cw) / 2.0, f64::from(d.canvas.y0) + f64::from(ch) / 2.0];
         }
         let resp = ui.interact(area, egui::Id::new("liquify-preview"), Sense::click_and_drag());
-        // Wheel zooms about the pointer.
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0
-                && let Some(hp) = resp.hover_pos()
-            {
-                let before = to_doc(d, area, hp);
-                // Liquify's own preview zoom, not the canvas (`zoom_levels` doesn't apply).
-                d.zoom = (d.zoom * (scroll / 200.0).exp()).clamp(0.01, 32.0);
-                let after = to_doc(d, area, hp);
-                d.center = [d.center[0] + before[0] - after[0], d.center[1] + before[1] - after[1]];
+        // The wheel zooms about the pointer, ×1.1 a notch, and so does a trackpad pinch (unless
+        // Preferences › Enhanced Controls › Zoom with Trackpad Pinch is off); a sideways scroll
+        // pans (#7210). Read every frame, so its modifier state follows.
+        let wheel = crate::wheel_nav::read(ctx, true, pinch_zooms);
+        if let Some(hp) = resp.hover_pos() {
+            match wheel {
+                Some(crate::wheel_nav::Wheel::Zoom(f)) => {
+                    let before = to_doc(d, area, hp);
+                    d.zoom = (d.zoom * f).clamp(ZOOM_MIN, ZOOM_MAX);
+                    let after = to_doc(d, area, hp);
+                    d.center = [d.center[0] + before[0] - after[0], d.center[1] + before[1] - after[1]];
+                }
+                Some(crate::wheel_nav::Wheel::Pan(v)) => {
+                    d.center = [d.center[0] - f64::from(v.x / d.zoom), d.center[1] - f64::from(v.y / d.zoom)];
+                }
+                None => {}
             }
         }
         d.update_view_preview(ctx, area);
@@ -852,7 +996,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         {
             clip.image(b.id(), img, uv, Color32::from_white_alpha((d.opts.backdrop_opacity / 100.0 * 255.0) as u8));
         }
-        if d.zoom > 1.0
+        if d.detail_view(ctx.pixels_per_point())
             && let (Some(bounds), Some(tex)) = (d.view_bounds, &d.view_tex)
         {
             let detail = ERect::from_min_max(
@@ -921,9 +1065,21 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 events.push(ToolEvent::Down { x: q[0], y: q[1], pressure: pr });
             } else if resp.dragged() || resp.is_pointer_button_down_on() {
                 let moved = d.cur.as_ref().is_some_and(|(_, l)| l[0] != q[0] || l[1] != q[1]);
-                // Stationary tools keep working while the brush is held still (30 dabs/s).
-                let held = d.opts.tool.is_stationary() && crate::gpu_canvas::now_ms() - d.last_dab > 33.0;
-                if moved || held {
+                // Stationary tools keep working while the brush is held still: a point every
+                // frame, each worth the time since the last, so the speed is the same at any
+                // frame rate and never stalls while the brush creeps.
+                let held = d.opts.tool.is_stationary();
+                // Every pointer position the platform reported this frame, not just the last, so
+                // a quick curved stroke keeps its curve instead of being cut into one straight
+                // chord per frame, and a detour that returns to where it began is not dropped.
+                let path: Vec<Pos2> =
+                    ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
+                let detour = path.len() > 1;
+                for p in path.iter().take(path.len().saturating_sub(1)) {
+                    let m = to_doc(d, area, *p);
+                    events.push(ToolEvent::Move { x: m[0], y: m[1], pressure: pr });
+                }
+                if moved || held || detour {
                     events.push(ToolEvent::Move { x: q[0], y: q[1], pressure: pr });
                 }
                 ctx.request_repaint();
@@ -936,15 +1092,18 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             events.push(ToolEvent::Up { x: q[0], y: q[1] });
         }
     });
-    for ev in events {
-        pointer(app, ev, mods);
-    }
+    dispatch_frame(app, events, mods, crate::gpu_canvas::now_ms());
     match action {
         Some("ok") => commit(app),
         Some("cancel") => cancel(app),
         _ => {}
     }
 }
+
+/// The preview's zoom range (1 = the dialog's 100 %). Liquify keeps its own zoom, apart from the
+/// canvas behind it.
+const ZOOM_MIN: f32 = 0.01;
+const ZOOM_MAX: f32 = 32.0;
 
 fn to_screen(d: &LiquifyDialog, area: ERect, p: [f64; 2]) -> Pos2 {
     area.center() + vec2(((p[0] - d.center[0]) as f32) * d.zoom, ((p[1] - d.center[1]) as f32) * d.zoom)
@@ -1355,5 +1514,311 @@ mod tests {
         control(&mut app, &json!({"cancel": true})).unwrap();
         assert!(app.distort.liquify.is_none());
         assert_eq!(app.session.active().unwrap().history.past_len(), 2, "cancel records nothing");
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }
+    }
+
+    /// A frame of the open dialog in a 1000 × 700 window with `events`; returns the preview's
+    /// centre (between the tool strip and the options panel, under the title strip).
+    fn frame(app: &mut PhotocraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Pos2 {
+        let screen = ERect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(app, ui.ctx()));
+        out.textures_delta.clear();
+        pos2((LEFT_W + screen.width() - RIGHT_W) / 2.0, (30.0 + screen.height()) / 2.0)
+    }
+
+    /// #7210: ⌘+ / ⌘− step Liquify's preview along the zoom ladder, ⌘0 fits it and ⌘1 is the
+    /// dialog's 100 %, through the canvas's own shortcuts; the canvas behind keeps its zoom.
+    #[test]
+    fn zoom_shortcuts_zoom_the_preview_not_the_canvas() {
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        frame(&mut app, &ctx, Vec::new());
+        let fitted = app.distort.liquify.as_ref().unwrap().zoom;
+        assert!(fitted > 0.0, "the preview fits on its first frame");
+        let canvas_zoom = app.ui.views.first().map(|v| v.zoom);
+        let mut press = |k: egui::Key| {
+            let raw = egui::RawInput { events: vec![key(k)], ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| crate::shortcuts::handle(&mut app, ui.ctx()));
+            app.distort.liquify.as_ref().unwrap().zoom
+        };
+        assert_eq!(press(egui::Key::Num1), 1.0);
+        assert_eq!(press(egui::Key::Equals), 2.0, "next step up the ladder");
+        assert_eq!(press(egui::Key::Plus), 3.0, "⌘+ typed as Plus too");
+        assert_eq!(press(egui::Key::Minus), 2.0);
+        assert_eq!(press(egui::Key::Num0), 0.0, "fit on the next frame");
+        frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app.distort.liquify.as_ref().unwrap().zoom, fitted);
+        assert_eq!(app.ui.views.first().map(|v| v.zoom), canvas_zoom, "the canvas behind keeps its zoom");
+    }
+
+    /// #7210: a trackpad pinch over the preview zooms it about the pointer (macOS sends no wheel
+    /// for it), unless Preferences › Enhanced Controls › Zoom with Trackpad Pinch is off; a wheel
+    /// notch is one ×1.1 step.
+    #[test]
+    fn pinch_and_wheel_zoom_the_preview_about_the_pointer() {
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        let center = frame(&mut app, &ctx, Vec::new());
+        let at = center + vec2(60.0, -40.0);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let screen = ERect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let area = ERect::from_min_max(pos2(LEFT_W, 30.0), pos2(screen.width() - RIGHT_W, screen.height()));
+        let (z0, under) = {
+            let d = app.distort.liquify.as_ref().unwrap();
+            (d.zoom, to_doc(d, area, at))
+        };
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::Zoom(2.0)]);
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert!((d.zoom - z0 * 2.0).abs() < 1e-4, "{} → {}", z0, d.zoom);
+        let still = to_doc(d, area, at);
+        assert!((still[0] - under[0]).abs() < 1e-3 && (still[1] - under[1]).abs() < 1e-3, "the point under the pointer stays: {under:?} → {still:?}");
+
+        let notch = ctx.options(|o| o.input_options.line_scroll_speed);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        let z1 = app.distort.liquify.as_ref().unwrap().zoom;
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel]);
+        let z2 = app.distort.liquify.as_ref().unwrap().zoom;
+        assert!(notch > 0.0 && (z2 / z1 - crate::wheel_nav::NOTCH).abs() < 1e-3, "one notch is ×1.1: {z1} → {z2}");
+
+        app.session.prefs.edit(|p| p.enhanced_controls.zoom_with_trackpad_pinch = false);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::Zoom(2.0)]);
+        assert_eq!(app.distort.liquify.as_ref().unwrap().zoom, z2, "a pinch does nothing with the preference off");
+    }
+
+    /// Preview off shows the image unwarped while strokes still change the field, and P turns it back
+    /// on, as Photoshop's Liquify Preview checkbox does (#7905). Each opening starts with it on.
+    #[test]
+    fn preview_off_shows_the_original_and_p_toggles_it() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        let render = |d: &LiquifyDialog, field: &LiquifyField| {
+            let mut out = vec![[0u8; 4]; d.proxy.w * d.proxy.h];
+            d.proxy.render(field, [0, 0, d.proxy.w, d.proxy.h], &mut out);
+            out
+        };
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert!(d.preview && d.describe()["preview"] == json!(true), "Liquify opens with Preview on");
+        let original = render(d, &LiquifyField::new(d.canvas, d.cell));
+        let stroke = |app: &mut PhotocraftApp, y: f64| {
+            for ev in [ToolEvent::Down { x: 35.0, y, pressure: 1.0 }, ToolEvent::Move { x: 60.0, y, pressure: 1.0 }, ToolEvent::Up { x: 60.0, y }] {
+                pointer(app, ev, egui::Modifiers::NONE);
+            }
+        };
+        control(&mut app, &json!({"tool": "forwardWarp", "size": 40})).unwrap();
+        stroke(&mut app, 40.0);
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert_ne!(d.out, original, "the warp shows");
+
+        let r = control(&mut app, &json!({"preview": false})).unwrap();
+        assert_eq!(r["preview"], json!(false));
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert_eq!(d.out, original, "Preview off: the image as it was");
+        // A stroke with Preview off still warps the field, unseen.
+        stroke(&mut app, 30.0);
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert_eq!(d.strokes.len(), 2);
+        assert_eq!(d.out, original, "still unwarped while Preview is off");
+        {
+            let d = app.distort.liquify.as_mut().unwrap();
+            d.zoom = 2.0;
+            d.view_bounds = Some(Rect::new(0, 0, 20, 20));
+            d.view_dirty = None;
+        }
+
+        // P turns it back on, with both strokes.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key { key: egui::Key::P, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        ctx.begin_pass(input);
+        keys(&mut app, &ctx);
+        ctx.end_pass().textures_delta.clear();
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert!(d.preview);
+        assert_eq!(d.out, render(d, &d.field), "Preview on: the warp of both strokes");
+        assert_eq!(d.view_dirty, d.view_bounds, "the zoomed preview is redrawn too");
+    }
+
+    /// A forward-warp stroke across the test layer, at row `y`.
+    fn warp_stroke(app: &mut PhotocraftApp, y: f64) {
+        for ev in [ToolEvent::Down { x: 35.0, y, pressure: 1.0 }, ToolEvent::Move { x: 60.0, y, pressure: 1.0 }, ToolEvent::Up { x: 60.0, y }] {
+            pointer(app, ev, egui::Modifiers::NONE);
+        }
+    }
+
+    /// The active layer's pixels over the whole document.
+    fn layer_pixels(app: &PhotocraftApp) -> Vec<f32> {
+        let st = app.session.active().unwrap();
+        st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().read_region(Rect::new(0, 0, 120, 80))
+    }
+
+    /// With Preview off, a stroke changes the displacement field but the display stays the original
+    /// image (#7905).
+    #[test]
+    fn a_stroke_with_preview_off_changes_the_field_but_not_the_display() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        control(&mut app, &json!({"tool": "forwardWarp", "size": 40, "preview": false})).unwrap();
+        let d = app.distort.liquify.as_ref().unwrap();
+        let (field_before, shown_before) = (d.field.clone(), d.out.clone());
+        assert_eq!(d.field.max_displacement(), 0.0);
+        warp_stroke(&mut app, 40.0);
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert_ne!(d.field, field_before, "the stroke changes the field");
+        assert!(d.field.max_displacement() > 3.0);
+        assert_eq!(d.out, shown_before, "the display does not change");
+    }
+
+    /// OK with Preview off applies the warp: the layer ends up exactly as it does when the same stroke
+    /// is committed with Preview on.
+    #[test]
+    fn ok_with_preview_off_applies_the_warp() {
+        let ctx = egui::Context::default();
+        let commit_with = |preview: bool| {
+            let mut app = app_with_layer();
+            let before = layer_pixels(&app);
+            open(&mut app, &ctx).unwrap();
+            control(&mut app, &json!({"tool": "forwardWarp", "size": 40, "preview": preview})).unwrap();
+            warp_stroke(&mut app, 40.0);
+            let past = app.session.active().unwrap().history.past_len();
+            control(&mut app, &json!({"commit": true})).unwrap();
+            assert!(app.distort.liquify.is_none());
+            assert_eq!(app.session.active().unwrap().history.past_len(), past + 1, "one Liquify step");
+            (before, layer_pixels(&app))
+        };
+        let (before, unpreviewed) = commit_with(false);
+        assert_ne!(unpreviewed, before, "OK with Preview off warps the layer");
+        assert_eq!(unpreviewed, commit_with(true).1, "the same warp as with Preview on");
+    }
+
+    /// The identity field (as large as the image's field) exists only while Preview is off: turning
+    /// Preview back on frees it, and closing the dialog drops it.
+    #[test]
+    fn the_identity_field_exists_only_while_preview_is_off() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        let identity = |app: &PhotocraftApp| app.distort.liquify.as_ref().unwrap().identity.is_some();
+        assert!(!identity(&app), "not made while Preview is on");
+        control(&mut app, &json!({"preview": false})).unwrap();
+        assert!(identity(&app));
+        control(&mut app, &json!({"preview": true})).unwrap();
+        assert!(!identity(&app), "freed when Preview is turned back on");
+        control(&mut app, &json!({"preview": false})).unwrap();
+        assert!(identity(&app), "made again when Preview is turned off again");
+        control(&mut app, &json!({"cancel": true})).unwrap();
+        assert!(app.distort.liquify.is_none(), "closing drops the dialog and its identity field");
+        open(&mut app, &ctx).unwrap();
+        let d = app.distort.liquify.as_ref().unwrap();
+        assert!(d.preview && d.identity.is_none(), "a new opening starts with Preview on and no identity field");
+    }
+
+    /// The dialog's field and recorded points after a stroke of `tool` from (40, 40) through
+    /// (50, 40) to (60, 40) over 32 ms, its moves handed over one frame at a time (`batched` false)
+    /// or both in one frame (`true`).
+    fn timed_stroke(tool: &str, pressure: f64, batched: bool) -> (LiquifyField, Vec<Vec<f64>>) {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        control(&mut app, &json!({"tool": tool, "size": 200, "pressure": pressure})).unwrap();
+        let none = egui::Modifiers::NONE;
+        let (a, b) = (ToolEvent::Move { x: 50.0, y: 40.0, pressure: 1.0 }, ToolEvent::Move { x: 60.0, y: 40.0, pressure: 1.0 });
+        dispatch_frame(&mut app, vec![ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }], none, 1000.0);
+        if batched {
+            dispatch_frame(&mut app, vec![a, b], none, 1032.0);
+        } else {
+            dispatch_frame(&mut app, vec![a], none, 1016.0);
+            dispatch_frame(&mut app, vec![b], none, 1032.0);
+        }
+        let d = app.distort.liquify.as_ref().unwrap();
+        let points = d.cur.as_ref().unwrap().0.points.clone();
+        (d.field.clone(), points)
+    }
+
+    /// A frame's moves share its time evenly: two moves batched into one frame paint what the same
+    /// moves give delivered one per frame over the same time (FredApps' review of #10690). Reading
+    /// the clock per event gave the first move nearly the whole frame and the second only processing
+    /// time, so a stationary tool's strength and where it landed depended on the batching.
+    #[test]
+    fn moves_batched_in_one_frame_share_its_time() {
+        for (tool, pressure) in [("freeze", 10.0), ("twirlCw", 100.0), ("bloat", 50.0), ("forwardWarp", 100.0)] {
+            let (separate, sp) = timed_stroke(tool, pressure, false);
+            let (batched, bp) = timed_stroke(tool, pressure, true);
+            let ms = |p: &[Vec<f64>]| p.iter().map(|q| q.get(3).copied().unwrap_or(0.0)).collect::<Vec<_>>();
+            assert_eq!(ms(&bp), [0.0, 16.0, 16.0], "{tool}: each move gets half the frame");
+            assert_eq!(ms(&sp), ms(&bp), "{tool}");
+            assert!(separate == batched, "{tool}: batching changed the field");
+        }
+    }
+
+    /// After a stall, a frame's batched moves count for at most `MAX_LIVE_MS` in all, as a single
+    /// move after the stall does, instead of each catching up on a share of the whole stall.
+    #[test]
+    fn a_stalled_frame_counts_for_at_most_the_catch_up_limit() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        control(&mut app, &json!({"tool": "twirlCw", "size": 60})).unwrap();
+        let none = egui::Modifiers::NONE;
+        dispatch_frame(&mut app, vec![ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }], none, 1000.0);
+        let moves = (1..=4).map(|k| ToolEvent::Move { x: 40.0 + f64::from(k), y: 40.0, pressure: 1.0 }).collect();
+        dispatch_frame(&mut app, moves, none, 3000.0);
+        let d = app.distort.liquify.as_ref().unwrap();
+        let total: f64 = d.cur.as_ref().unwrap().0.points.iter().filter_map(|p| p.get(3)).sum();
+        assert_eq!(total, MAX_LIVE_MS);
+    }
+
+    /// The zoom buttons and keys step Liquify's own zoom along the ladder within its range.
+    #[test]
+    fn zoom_commands_step_the_ladder_within_the_preview_range() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        let d = app.distort.liquify.as_mut().unwrap();
+        d.zoom = 0.4;
+        d.zoom_command("view.zoomIn");
+        assert_eq!(d.zoom, 0.5);
+        d.zoom_command("view.zoomOut");
+        assert_eq!(d.zoom, 1.0 / 3.0);
+        d.zoom = ZOOM_MAX;
+        d.zoom_command("view.zoomIn");
+        assert_eq!(d.zoom, ZOOM_MAX, "no further than the preview's own range");
+        d.zoom_command("view.actualPixels");
+        assert_eq!(d.zoom, 1.0);
+        d.zoom_command("view.fitOnScreen");
+        assert_eq!(d.zoom, 0.0, "fit on the next frame");
+    }
+
+    /// The source-resolution view replaces the proxy whenever a proxy pixel would cover more than
+    /// a screen pixel, down to one document pixel per screen pixel (50 % on a 2× display).
+    #[test]
+    fn the_detail_view_takes_over_from_the_proxy_down_to_one_pixel_per_pixel() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_layer();
+        open(&mut app, &ctx).unwrap();
+        let d = app.distort.liquify.as_mut().unwrap();
+        d.proxy.scale = 4.0;
+        d.zoom = 0.5;
+        assert!(d.detail_view(2.0), "50 % on a 2× display: a document pixel per device pixel");
+        assert!(!d.detail_view(1.0), "50 % on a 1× display: the proxy, which is no coarser than the screen there");
+        d.zoom = 0.3;
+        assert!(!d.detail_view(2.0), "below a pixel per pixel the proxy stays");
+        d.proxy.scale = 1.0;
+        d.zoom = 1.0;
+        assert!(!d.detail_view(1.0), "a full-size proxy at 100 % is already sharp");
+        assert!(d.detail_view(2.0));
     }
 }

@@ -3052,3 +3052,6 @@ curves	Smooth	Lisser
 	Remove after each stroke	Supprimer après chaque trait
 	Apply the removal ({key})	Appliquer la suppression ({key})
 	Strokes to remove: {n} (Enter applies, Esc cancels)	Traits à supprimer : {n} (Entrée applique, Échap annule)
+	Before	Avant
+	Show Before  (P)	Afficher l'avant  (P)
+	Show After  (P)	Afficher l'après  (P)

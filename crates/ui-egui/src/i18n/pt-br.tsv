@@ -3841,3 +3841,5 @@ layerLabel	No Color	Sem cor
 	Remove after each stroke	Remover após cada traço
 	Apply the removal ({key})	Aplicar a remoção ({key})
 	Strokes to remove: {n} (Enter applies, Esc cancels)	Traços a remover: {n} (Enter aplica, Esc cancela)
+	Show Before  (P)	Mostrar antes  (P)
+	Show After  (P)	Mostrar depois  (P)

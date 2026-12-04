@@ -2691,3 +2691,6 @@ curves	Smooth	Glätten
 	Remove after each stroke	Nach jedem Strich entfernen
 	Apply the removal ({key})	Entfernen anwenden ({key})
 	Strokes to remove: {n} (Enter applies, Esc cancels)	Striche zum Entfernen: {n} (Eingabe wendet an, Esc bricht ab)
+	Before	Vorher
+	Show Before  (P)	Vorher anzeigen  (P)
+	Show After  (P)	Nachher anzeigen  (P)
